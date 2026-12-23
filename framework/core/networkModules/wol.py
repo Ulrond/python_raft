@@ -79,7 +79,10 @@ class networkWol():
             ValueError: with a clear, field-named message if the MAC is not
                 twelve hexadecimal digits.
         """
-        hex_mac = mac.strip().replace(":", "").replace("-", "").replace(".", "")
+        hex_mac = (
+            mac.strip().replace(":", "").replace("-", "").replace(".", "")
+            if isinstance(mac, str) else ""
+        )
         if len(hex_mac) != 12 or any(c not in "0123456789abcdefABCDEF" for c in hex_mac):
             raise ValueError(
                 "Invalid Wake-on-LAN 'mac' address: {!r} "
