@@ -54,6 +54,12 @@ OPEN_TIMEOUT = 30
 RUN_FAILED = 255
 TIMED_OUT = 124
 BY_SIGNAL = 128
+# The signals that ask a program to end.
+REQUESTS = signal.SIGINT, signal.SIGTERM, signal.SIGHUP
+# Seconds in which more signals are the same request to end: Ctrl-C and xts can each send one.
+SAME_REQUEST = 0.5
+# Seconds between two lines or figures of progress.
+PROGRESS_INTERVAL = 0.2
 
 # Settings and the environment variable each is taken from when it is not given.
 SETTINGS = {
@@ -327,6 +333,18 @@ def plural(count: int, name: str) -> str:
     return f"{count} {name}{'' if count == 1 else 's'}"
 
 
+def callersTerminal(out: screen) -> tuple:
+    """Return the size and type of the terminal this runs in, or of a usual one."""
+    size = 80, 24
+    for each in (out.output, out.errors, 0):
+        # Through xts only standard input is the terminal.
+        with contextlib.suppress(OSError):
+            columns, rows = os.get_terminal_size(each)
+            size = columns or 80, rows or 24
+            break
+    return *size, os.environ.get("TERM") or "xterm"
+
+
 def run(args, target: box, out: screen) -> dict:
     """Run a command on the box, and pass on its output and exit code."""
     from framework.core.commandModules.consoleInterface import consoleTimeoutError
@@ -337,7 +355,8 @@ def run(args, target: box, out: screen) -> dict:
     command = words[0] if len(words) == 1 else shlex.join(words)
     session = target.shell()
     try:
-        result = session.run(command, timeout=args.timeout, on_output=None if args.json else out.show, end_command=True)
+        result = session.run(command, timeout=args.timeout, on_output=None if args.json else out.show, end_command=True,
+                             terminal=callersTerminal(out) if args.tty else None)
     except consoleTimeoutError as e:
         raise failure(str(e), TIMED_OUT, stdout=e.stdout, stderr=e.stderr) from None
     given = {"stdout": result.stdout, "stderr": result.stderr}
@@ -392,25 +411,39 @@ def copy(args, target: box, out: screen) -> dict:
     def path(given):
         return given[1:] or "./" if given.startswith(":") else given
 
-    shown = False
+    last, latest, shown = 0, (0, None), None
+    atTerminal = os.isatty(out.errors) and not args.progress
 
-    def progress(done, total):
+    def show():
         nonlocal shown
-        now = time.monotonic()
-        if now - progress.last >= 0.2 or done == total:
-            progress.last = now
-            shown = True
+        shown = latest
+        done, total = latest
+        if args.progress:
+            text = f"progress {done}{'' if total is None else f' {total}'}\n"
+        else:
             part = f"{done * 100 // total}% of {total / 1e6:.1f} MB" if total else f"{done / 1e6:.1f} MB"
-            out.show("stderr", f"\r\033[K{part}".encode())
+            text = f"\r\033[K{part}"
+        out.show("stderr", text.encode())
 
-    progress.last = 0
+    def progress(*figures):
+        nonlocal last, latest
+        latest = figures
+        now = time.monotonic()
+        if now - last >= PROGRESS_INTERVAL:
+            last = now
+            show()
+
     session = target.shell()
     try:
         files = (session.copy_to if toBox else session.copy_from)(
             path(args.source), path(args.destination), changed_only=args.changed_only, timeout=args.timeout,
-            progress=progress if os.isatty(out.errors) else None)
+            progress=progress if args.progress or atTerminal else None)
+        if args.progress and shown is None:
+            show()  # There was nothing to copy, which a program is told too.
     finally:
-        if shown:
+        if args.progress and shown not in (None, latest):
+            show()
+        if atTerminal and shown:
             out.show("stderr", b"\r\033[K")
     if not args.json:
         out.show("stdout", f"{plural(len(files), 'file')} copied\n".encode())
@@ -432,7 +465,7 @@ def switch(state: str, control, out: screen) -> str:
 @contextlib.contextmanager
 def undisturbed():
     """Put off Ctrl-C and the like, here and in the programs started meanwhile."""
-    before = {each: signal.signal(each, signal.SIG_IGN) for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    before = {each: signal.signal(each, signal.SIG_IGN) for each in REQUESTS}
     try:
         yield
     finally:
@@ -592,7 +625,11 @@ Options go before the command. One word is a line for the shell of the box: 'ls 
 More words are one command, and reach it as they are here: ls "/my folder".
 
 Exits with the exit code of the command, or 255 if it could not be run, 124 if the time ran
-out and 130 after Ctrl-C. The last two end the command on the box.""")
+out and 130 after Ctrl-C. The last two end the command on the box, and pass on what it still
+writes.""")
+    each.add_argument("--tty", action="store_true",
+                      help="give the command a terminal: programs then show each line as they write it, "
+                           "and errors come with the output")
     each.add_argument("--timeout", type=seconds, metavar="SECONDS", help="time limit, or else none")
     each.add_argument("words", nargs=argparse.REMAINDER, metavar="command", help="command to run, with its arguments")
     each = add(console, epilog="""\
@@ -604,6 +641,9 @@ it has said nothing for 2 seconds.""")
 A path that starts with : is on the box, and without a / after that it is in the home folder.
 With / at the end of the destination, it is the folder to copy into.
   copy app.tar :/tmp/          copy :/var/log/messages ./""")
+    each.add_argument("--progress", action="store_true",
+                      help='write lines on standard error for a program to read: "progress", the bytes copied and, '
+                           "where it is known, the bytes in all")
     each.add_argument("--changed-only", action="store_true", help="pass over files that are the same, by checksum")
     each.add_argument("--timeout", type=seconds, metavar="SECONDS", help="time limit, or else none")
     each.add_argument("source", metavar="from", help="file or folder to copy")
@@ -641,12 +681,23 @@ def fillIn(args) -> None:
 
 def handleSignals() -> None:
     """Turn a request to end into an exception, unless it is being ignored, as under nohup."""
-    def end(number, _):
-        raise interrupted(number)
+    last = float("-inf")
 
-    for each in (signal.SIGTERM, signal.SIGHUP):
+    def end(number, _):
+        nonlocal last
+        before, last = last, time.monotonic()
+        if last - before > SAME_REQUEST:
+            raise interrupted(number)
+
+    for each in REQUESTS:
         if signal.getsignal(each) != signal.SIG_IGN:
             signal.signal(each, end)
+
+
+def ignoreSignals() -> None:
+    """Take no more requests to end, as what comes of one is settled."""
+    for each in REQUESTS:
+        signal.signal(each, signal.SIG_IGN)
 
 
 def work(args, out: screen) -> dict:
@@ -695,6 +746,7 @@ def main() -> int:
         # Whoever read the output has gone, as after head.
         return BY_SIGNAL + signal.SIGPIPE
     except KeyboardInterrupt as e:
+        ignoreSignals()
         code, message = BY_SIGNAL + getattr(e, "number", signal.SIGINT), "interrupted"
         if out.lastError and runs:
             message += f": {out.lastError}"
@@ -717,4 +769,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    exitCode = main()
+    ignoreSignals()  # One that comes as Python ends would change the exit code.
+    sys.exit(exitCode)

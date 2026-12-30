@@ -54,7 +54,7 @@ import yaml
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 sys.path.append(ROOT)
 
-from tests.consoleTestServers import PASSWORD, USERNAME, WITH_TERMINAL, sshServer, tcpServer
+from tests.consoleTestServers import PASSWORD, USERNAME, WITH_TERMINAL, letCtrlCIn, sshServer, tcpServer
 
 HOST_KEY = paramiko.ECDSAKey.generate()
 BOX = [sys.executable, os.path.join(ROOT, "framework/tools/box.py")]
@@ -99,8 +99,7 @@ def isRunning(pid):
 
 
 def setUpModule():
-    """Let Ctrl-C end programs, which take this over: a shell turns it off for what it runs in the background."""
-    unittest.addModuleCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+    letCtrlCIn()
 
 
 class restartingBox(sshServer):
@@ -241,7 +240,9 @@ class TestRun(boxTestCase):
         pid = int(waitFor(lambda: os.path.exists(f"{self.home}/pid") and get(f"{self.home}/pid"), "the command"))
         process.send_signal(number)
         _, errors = process.communicate(timeout=LIMIT)
-        self.assertEqual((process.returncode, errors), (128 + number, b"raft: interrupted\n"))
+        self.assertEqual(process.returncode, 128 + number)
+        # Before it can be what the shell on the box says of the end of its commands.
+        self.assertTrue(errors.endswith(b"raft: interrupted\n"), errors)
         waitFor(lambda: not isRunning(pid), "the command to end")
 
     def test_ctrl_c_ends_the_command_on_the_box(self):
@@ -252,6 +253,31 @@ class TestRun(boxTestCase):
 
     def test_being_told_to_end_ends_the_command_too(self):
         self.interrupt("sh -c 'echo $$ > pid; exec sleep 300'", signal.SIGTERM)
+
+    LAST_WORDS = "trap 'echo saved; echo bad >&2; exit 3' INT TERM; echo started; sleep 300 & wait"
+
+    def test_what_a_command_writes_as_it_is_ended_is_passed_on(self):
+        for options, output, errors in (([], b"saved\n", b"bad\n"), (["--tty"], b"saved\r\nbad\r\n", b"")):
+            for number in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(options, number=number):
+                    process = self.start([*BOX, "run", "--config", self.config(), *options, self.LAST_WORDS])
+                    self.assertIn(b"started", process.stdout.readline())
+                    process.send_signal(number)
+                    self.assertEqual(process.communicate(timeout=LIMIT), (output, errors + b"raft: interrupted\n"))
+                    self.assertEqual(process.returncode, 128 + number)
+
+    def test_what_it_writes_after_its_time_ran_out_is_in_the_json(self):
+        code, output, _ = self.raft("run", "--json", "--timeout", "2", self.LAST_WORDS)
+        result = json.loads(output)
+        self.assertEqual((code, result["stdout"], result["stderr"]), (124, "started\nsaved\n", "bad\n"))
+
+    def test_terminal_for_the_command(self):
+        command = "test -t 0 && test -t 1 && test -t 2 && stty size; echo bad >&2; exit 3"
+        self.assertEqual(self.raft("run", "--tty", command), (3, "24 80\r\nbad\r\n", ""))
+        self.assertEqual(self.raft("run", command), (3, "", "bad\n"))
+        person = terminal(self, [*BOX, "run", "--config", self.config(), "--tty", command], columns=91, rows=33)
+        self.assertEqual(person.wait(), 3)
+        person.expect(b"33 91")
 
     def test_command_ends_when_its_time_runs_out(self):
         self.assertIn("did not finish within 2", self.fails(
@@ -575,6 +601,45 @@ class TestCopy(boxTestCase):
         for paths in (("file", "there"), (":file", ":there")):
             self.assertIn("must start with :", self.fails("copy", *paths))
 
+    def test_progress_for_a_program(self):
+        put(f"{self.here}/large", "x" * 5_000_000)
+        os.mkdir(f"{self.home}/folder")
+        put(f"{self.home}/folder/file", "content")
+        started = time.monotonic()
+        code, output, errors = self.raft("copy", "--progress", "large", ":there")
+        lines = errors.splitlines()
+        self.assertEqual((code, output, lines[-1]), (0, "1 file copied\n", "progress 5000000 5000000"))
+        self.assertLess(len(lines), 3 + 5 * (time.monotonic() - started))
+        for line in lines:
+            self.assertRegex(line, r"\Aprogress \d+ 5000000\Z")
+        self.assertEqual(self.raft("copy", "--progress", ":folder", "back"), (0, "1 file copied\n", "progress 7\n"))
+        self.assertEqual(self.raft("copy", "--progress", "--changed-only", ":folder", "back"),
+                         (0, "0 files copied\n", "progress 0\n"))
+
+    def test_stopping_leaves_nothing_on_the_box(self):
+        with open(f"{self.here}/large", "wb") as file:
+            file.truncate(1 << 30)
+        os.mkdir(f"{self.home}/new")
+        for wait, numbers in enumerate(([signal.SIGINT], [signal.SIGTERM], [signal.SIGINT, signal.SIGTERM, signal.SIGINT])):
+            process = self.start([*BOX, "copy", "--config", self.config(), "large", ":new/there"])
+            waitFor(lambda: os.listdir(f"{self.home}/new"), "the copy to begin")
+            time.sleep(wait / 10)
+            for number in numbers:
+                process.send_signal(number)
+                time.sleep(0.1)
+            self.assertEqual(process.communicate(timeout=LIMIT), (b"", b"raft: interrupted\n"))
+            self.assertEqual((process.returncode, os.listdir(f"{self.home}/new")), (128 + numbers[0], []))
+
+    def test_lost_connection_says_which_copy(self):
+        put(f"{self.here}/large", "x" * 5_000_000)
+        self.tool("tar", f"echo $$ > {self.home}/pid; exec sleep 300")
+        process = self.start([*BOX, "copy", "--config", self.config(), "large", ":there"])
+        pid = int(waitFor(lambda: os.path.exists(f"{self.home}/pid") and get(f"{self.home}/pid"), "the copy to begin"))
+        self.addCleanup(os.kill, pid, signal.SIGKILL)
+        self.server.dropAll()
+        self.assertEqual(process.communicate(timeout=LIMIT), (
+            b"", b"raft: Failed to copy [large] to [there] - the SSH connection to 127.0.0.1 was lost\n"))
+
     def test_progress_is_shown_on_a_terminal(self):
         person = terminal(self, [*BOX, "copy", "--config", self.config(), "file", ":there"])
         self.assertEqual(person.wait(), 0)
@@ -782,6 +847,18 @@ class TestXts(boxTestCase):
     def test_run(self):
         self.assertEqual(self.raft("run", "sh", "-c", "echo \"$1\"; echo err >&2; exit 3", "sh", "a  $b"),
                          (3, "a  $b\n", "err\n"))
+
+    def test_progress_comes_as_the_copy_goes(self):
+        put(f"{self.here}/large", "x" * 20_000_000)
+        real = shutil.which("tar")
+        self.tool("tar", f"while [ ! -e {self.home}/go ]; do sleep 0.1; done; exec {real} \"$@\"")
+        process = self.start([XTS, "raft", "copy", "--config", self.config(), "--progress", "large", ":there"])
+        # The box has not taken any of it to a file yet, and holds the rest back.
+        self.assertRegex(process.stderr.readline(), rb"\Aprogress \d+ 20000000\n\Z")
+        put(f"{self.home}/go", "")
+        output, errors = process.communicate(timeout=LIMIT)
+        self.assertEqual((process.returncode, output, errors.splitlines()[-1]),
+                         (0, b"1 file copied\n", b"progress 20000000 20000000"))
 
     def test_run_with_the_configuration_on_standard_input(self):
         given = get(self.config()).encode()
