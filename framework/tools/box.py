@@ -35,10 +35,12 @@ import json
 import logging
 import os
 import re
+import select
 import shlex
 import signal
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from types import ModuleType, SimpleNamespace
@@ -50,6 +52,8 @@ sys.path[0] = ROOT
 
 # Seconds to wait for a console to open.
 OPEN_TIMEOUT = 30
+# Seconds to wait for room for the last message.
+LAST_WAIT = 2
 # Exit codes besides those of a command run on the box: as ssh, timeout and shells give.
 RUN_FAILED = 255
 TIMED_OUT = 124
@@ -143,12 +147,19 @@ class screen:
         while data:
             data = data[os.write(descriptor, data):]
 
+    def showLast(self, text: str) -> None:
+        """Write to standard error, unless nobody reads it: that must not keep the program from ending."""
+        data = text.encode(errors="replace")
+        while data and select.select([], [self.errors], [], LAST_WAIT)[1]:
+            # As much as a pipe with room takes without a wait.
+            data = data[os.write(self.errors, data[:select.PIPE_BUF]):]
+
     def hide(self, text: str) -> str:
         """Take what is secret out of a text."""
         for secret in self.secrets:
-            # A short one is hidden only as a word: gaps in other words would give it away.
-            edge = r"\b" if len(secret) < 4 else ""
-            text = re.sub(edge + re.escape(secret) + edge, "***", text)
+            # A short one is hidden only on its own: gaps in other words would give it away.
+            before, after = (r"(?<!\w)", r"(?!\w)") if len(secret) < 4 else ("", "")
+            text = re.sub(before + re.escape(secret) + after, "***", text)
         return text
 
     @contextlib.contextmanager
@@ -523,14 +534,26 @@ def key(args, target: box, out: screen) -> dict:
     return {"sent": keys}
 
 
-def whichStart(session) -> tuple:
+def whichStart(session, timeout: float = 10) -> tuple:
     """Return what tells this start of the box from every other, or None if the box cannot say."""
-    result = session.run(WHICH_START, timeout=10)
+    result = session.run(WHICH_START, timeout=timeout)
     lines = result.stdout.splitlines()
     if result.exit_code or len(lines) < 2:
         return None
     # The name of the process, in brackets, can hold spaces. The start time is 20th after it.
     return lines[0], lines[1].rpartition(")")[2].split()[19]
+
+
+@contextlib.contextmanager
+def closedAfter(session, limit: float):
+    """Close a console when the time is over, which ends whatever waits for it."""
+    timer = threading.Timer(limit, session.close)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
 
 
 def reboot(args, target: box, out: screen) -> dict:
@@ -541,30 +564,39 @@ def reboot(args, target: box, out: screen) -> dict:
     if not before:
         raise failure("the box was not rebooted, as it does not say when it started, so that could not be proven")
     started = time.monotonic()
+
+    def left():
+        return max(0, started + args.timeout - time.monotonic())
+
     try:
-        result = session.run(REBOOT, timeout=OPEN_TIMEOUT)
+        result = session.run(REBOOT, timeout=min(OPEN_TIMEOUT, left()))
         # A signal ends it when the box is quick to go down.
         if 0 < result.exit_code < BY_SIGNAL:
             raise failure(f"the box did not take the reboot: {result.stderr.strip() or f'exit code {result.exit_code}'}")
     except consoleError:
         pass  # Gone already, or too busy going to answer.
-    problem = None
-    while (left := started + args.timeout - time.monotonic()) > 0:
-        time.sleep(min(1, left))
+    problem, answered = None, False
+    while left():
+        time.sleep(min(1, left()))
+        limit = min(10, left())
+        if not limit:
+            break
         try:
             session.close()
-            session.open(raise_on_error=True, timeout=max(1, min(10, left)))
-            now = whichStart(session)
-            if now and now != before:
+            with closedAfter(session, left()):
+                session.open(raise_on_error=True, timeout=limit)
+                now = whichStart(session, min(10, left()))
+            if now and now != before and left():
                 took = round(time.monotonic() - started, 1)
                 if not args.json:
                     out.show("stdout", f"The box is up again after {took:g} seconds\n".encode())
                 return {"seconds": took}
+            answered = True
             problem = None if now else "it does not say when it started"
-        except consoleTimeoutError:
-            problem = "it does not run commands"
         except consoleError as e:
-            problem = str(e)
+            # One that the time limit cut short says nothing new of a box that has just answered.
+            if left() or not answered:
+                problem = "it does not run commands" if isinstance(e, consoleTimeoutError) else str(e)
     if problem:
         raise failure(f"the box went away, and was not back after {args.timeout:g} seconds: {problem}")
     raise failure(f"the box had not gone down {args.timeout:g} seconds after it was told to reboot")
@@ -764,7 +796,7 @@ def main() -> int:
         if asJson:
             out.show("stdout", (json.dumps(result) + "\n").encode())
         if message:
-            out.show("stderr", f"raft: {message}\n".encode(errors="replace"))
+            out.showLast(f"raft: {message}\n")
     return code
 
 
